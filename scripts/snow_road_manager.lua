@@ -3,15 +3,18 @@
 -- 适用于《饥荒：单机版》（本体 / 巨人国 / 海难 / 哈姆雷特，API Version 6）
 --
 -- 核心设计：
--- 1. 严格保持原版卵石路（GROUND.ROAD）被相邻高优先级地皮（草地/森林/草原/泥土等）
---    从两侧向内悬挑遮盖后的「蜿蜒窄小路」几何形态（47 态 Marching-Squares 内切图集），
---    绝不将整块 4x4 卵石路地皮画满方砖；多格铺设成广场时内部自动无缝连通。
+-- 1. 三档原生积雪过渡图集（snow_road_clear / snow_road_natural / snow_road_light）：
+--    - 严格保留卵石路（GROUND.ROAD）47 态 Marching-Squares 蜿蜒窄小路形态；
+--    - 基于原版 snow.tex 无缝雪团遮罩与边缘向内距离场烘焙积雪渐变镂空：透明/半透明处
+--      直接透出底下 MapComponent 渲染的真实动态雪地（自动随昼夜黄昏火光同步变色！），
+--      彻底摒弃在单机版 BACKGROUND 层无效的 SetAddColour 以及压暗路面的 RGB<1 乘色；
+--    - 精确采用 600px (4.0000x4.0000 世界单位，IEEE-754 零浮点缝隙) 网格避免半透明重叠接缝。
 -- 2. 同步支持跨世界带入雪地铺设的哈姆雷特石板路地皮（GROUND.COBBLEROAD），
---    还原其原版编织石砖街面与凸起路沿砖悬挑（SortOrder = 2）视觉效果。
+--    还原编织石砖街面、凸起路牙悬挑（SortOrder = 2）及对应档位的覆雪斑驳效果。
 -- 3. 性能与存档安全：
---    - 非雪天、春季泥泞（mud.tex）、洞穴、火山、哈姆雷特室内 100% 休眠（0.000ms 开销）；
---    - 积雪期采用相机目标滑窗 + 实体对象池复用（persists = false，零存档写入）；
---    - 玩家站立不动时不重复扫描地皮网格；草叉挖铺通过 Map:SetTile 钩子同帧局部刷新。
+--    - 非雪天、春季泥泞（mud.tex）、洞穴、火山、哈姆雷特室内零定时器零实体（0.000ms）；
+--    - 积雪期采用相机视窗 + 实体对象池复用（persists = false，零存档写入）；
+--    - 草叉铺挖经 Map:SetTile 钩子同帧局部刷新 3x3 邻域。
 -- ============================================================================
 
 local SnowRoadManager = {}
@@ -22,7 +25,6 @@ local MAX = math.max
 local ABS = math.abs
 
 -- 256 -> 48 态 Klei 标准 Marching-Squares 悬挑元素映射表（索引 = 8邻域掩码 + 1）
--- 位定义：W=1(-X), N=2(-Z), E=4(+X), S=8(+Z), NW=16, NE=32, SE=64, SW=128
 local MASK_TO_ELEM = {
     17, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
     18, 2, 3, 4, 42, 6, 7, 8, 35, 10, 11, 12, 48, 14, 15, 16,
@@ -42,7 +44,6 @@ local MASK_TO_ELEM = {
     32, 40, 37, 45, 38, 6, 46, 8, 39, 47, 11, 12, 48, 14, 15, 16,
 }
 
--- 预生成动画名称查表，避免运行期字符串拼接产生 GC
 local COBBLE_ANIM_NAMES = {}
 local STONEROAD_ANIM_NAMES = {}
 for i = 1, 48 do
@@ -51,16 +52,9 @@ for i = 1, 48 do
     STONEROAD_ANIM_NAMES[i] = "s" .. suffix
 end
 
--- 不同显示风格在满雪时的目标保留薄霜比例（通过 AnimState SetMultColour/SetAddColour 预乘无接缝控制）
-local STYLE_FROST_TARGET = {
-    clear = 0.00,
-    natural = 0.14,
-    light = 0.34,
-}
-
--- 积雪激活与退出滞回阈值，避免临界点频繁抖动开关
-local SNOW_ON_THRESHOLD = 0.04
-local SNOW_OFF_THRESHOLD = 0.025
+local SNOW_ON_THRESHOLD = 0.035
+local SNOW_OFF_THRESHOLD = 0.020
+local SNOW_FULL_FADE_SPAN = 0.160
 local POLL_INTERVAL = 0.15
 
 local function BuildTilePriorityTable()
@@ -97,7 +91,7 @@ local function CalibrateGrid(map)
     }
 end
 
-local function CreateOverlayEntity()
+local function CreateOverlayEntity(build_name)
     local inst = CreateEntity()
     inst.persists = false
     inst.entity:AddTransform()
@@ -108,8 +102,8 @@ local function CreateOverlayEntity()
     inst:AddTag("NOCLICK")
     inst:AddTag("NOBLOCK")
 
-    inst.AnimState:SetBank("snow_road_tiles")
-    inst.AnimState:SetBuild("snow_road_tiles")
+    inst.AnimState:SetBank(build_name)
+    inst.AnimState:SetBuild(build_name)
     inst.AnimState:SetOrientation(ANIM_ORIENTATION.OnGround)
     inst.AnimState:SetLayer(LAYER_BACKGROUND)
     inst.AnimState:SetSortOrder(1)
@@ -125,7 +119,12 @@ function SnowRoadManager.Install(config)
         return
     end
 
-    local frost_target = STYLE_FROST_TARGET[config.snow_style or "natural"] or STYLE_FROST_TARGET.natural
+    local style = config.snow_style or "natural"
+    if style ~= "clear" and style ~= "natural" and style ~= "light" then
+        style = "natural"
+    end
+    local build_name = "snow_road_" .. style
+
     local base_radius = tonumber(config.view_radius_tiles) or 10
     if base_radius < 6 then
         base_radius = 6
@@ -144,21 +143,21 @@ function SnowRoadManager.Install(config)
         tile_cobbleroad = GROUND.COBBLEROAD,
         tile_interior = GROUND.INTERIOR,
         tile_flood = GROUND.FLOOD,
-        overlay_is_snow = true, -- forest/porkland/shipwrecked 默认初始化为 snow.tex
+        overlay_is_snow = true,
         active = false,
-        last_frost = -1,
+        last_fade_alpha = -1,
         center_tx = nil,
         center_ty = nil,
         eff_radius = base_radius,
-        active_base = {}, -- key -> pooled entity (SortOrder = 1)
-        active_curb = {}, -- key -> pooled entity (SortOrder = 2, 石板路外沿路牙)
+        active_base = {},
+        active_curb = {},
         free_pool = {},
         poll_task = nil,
     }
 
     local StopPolling
 
-    local function AcquireEntity(sort_order, frost)
+    local function AcquireEntity(sort_order, fade_alpha)
         local n = #state.free_pool
         local ent
         if n > 0 then
@@ -167,20 +166,19 @@ function SnowRoadManager.Install(config)
             if ent and ent:IsValid() then
                 ent:ReturnToScene()
             else
-                ent = CreateOverlayEntity()
+                ent = CreateOverlayEntity(build_name)
             end
         else
-            ent = CreateOverlayEntity()
+            ent = CreateOverlayEntity(build_name)
         end
         if ent._srv_sort ~= sort_order then
             ent.AnimState:SetSortOrder(sort_order)
             ent._srv_sort = sort_order
         end
-        if ent._srv_frost ~= frost then
-            local m = 1.0 - frost
-            ent.AnimState:SetMultColour(m, m, m, 1.0)
-            ent.AnimState:SetAddColour(frost, frost, frost, 1.0)
-            ent._srv_frost = frost
+        if ent._srv_fade ~= fade_alpha then
+            -- 严格保持 RGB = 1.0 原色不压暗路面，仅用 alpha 控制初雪/融雪渐入渐出
+            ent.AnimState:SetMultColour(1.0, 1.0, 1.0, fade_alpha)
+            ent._srv_fade = fade_alpha
         end
         return ent
     end
@@ -216,24 +214,21 @@ function SnowRoadManager.Install(config)
         end
     end
 
-    local function ApplyFrostToAll(frost)
-        if ABS(frost - state.last_frost) < 0.004 then
+    local function ApplyFadeToAll(fade_alpha)
+        if ABS(fade_alpha - state.last_fade_alpha) < 0.005 then
             return
         end
-        state.last_frost = frost
-        local m = 1.0 - frost
+        state.last_fade_alpha = fade_alpha
         for _, ent in pairs(state.active_base) do
             if ent and ent:IsValid() then
-                ent.AnimState:SetMultColour(m, m, m, 1.0)
-                ent.AnimState:SetAddColour(frost, frost, frost, 1.0)
-                ent._srv_frost = frost
+                ent.AnimState:SetMultColour(1.0, 1.0, 1.0, fade_alpha)
+                ent._srv_fade = fade_alpha
             end
         end
         for _, ent in pairs(state.active_curb) do
             if ent and ent:IsValid() then
-                ent.AnimState:SetMultColour(m, m, m, 1.0)
-                ent.AnimState:SetAddColour(frost, frost, frost, 1.0)
-                ent._srv_frost = frost
+                ent.AnimState:SetMultColour(1.0, 1.0, 1.0, fade_alpha)
+                ent._srv_fade = fade_alpha
             end
         end
     end
@@ -249,7 +244,6 @@ function SnowRoadManager.Install(config)
         if nt == nil or nt == state.tile_road then
             return false
         end
-        -- 相邻为哈姆雷特石板路时，让卵石路直连石板路边缘，由石板路 SortOrder=2 路牙自然压边不留白缝
         if enable_cobbleroad and state.tile_cobbleroad ~= nil and nt == state.tile_cobbleroad then
             return false
         end
@@ -277,7 +271,6 @@ function SnowRoadManager.Install(config)
         if p == nil then
             return false
         end
-        -- 排除水面图层（SW/Hamlet 海洋图层排在列表末尾，优先级 > prio_cobbleroad，自然被 p < prio_cobbleroad 过滤）
         return p < state.prio_cobbleroad
     end
 
@@ -297,9 +290,8 @@ function SnowRoadManager.Install(config)
         local sy = grid.step_y
         local wx = grid.cx + (tx - grid.tx0) * sx * 4.0
         local wz = grid.cz + (ty - grid.ty0) * sy * 4.0
-        local frost = (state.last_frost >= 0) and state.last_frost or 0.0
+        local fade_alpha = (state.last_fade_alpha >= 0) and state.last_fade_alpha or 1.0
 
-        -- 1. 主路面层（SortOrder = 1）：GROUND.ROAD 窄路内切 或 GROUND.COBBLEROAD 石砖内芯
         local want_base_anim = nil
         if enable_road and t == state.tile_road then
             local mask = 0
@@ -321,7 +313,7 @@ function SnowRoadManager.Install(config)
         local cur_base = state.active_base[key]
         if want_base_anim ~= nil then
             if cur_base == nil or not cur_base:IsValid() then
-                cur_base = AcquireEntity(1, frost)
+                cur_base = AcquireEntity(1, fade_alpha)
                 state.active_base[key] = cur_base
             end
             if cur_base._srv_tx ~= tx or cur_base._srv_ty ~= ty then
@@ -338,7 +330,6 @@ function SnowRoadManager.Install(config)
             state.active_base[key] = nil
         end
 
-        -- 2. 石板路凸起路牙外悬挑层（SortOrder = 2）
         local want_curb_anim = nil
         if enable_cobbleroad and state.tile_cobbleroad ~= nil and CanReceiveCobbleroadCurb(t) then
             local tc = state.tile_cobbleroad
@@ -363,7 +354,7 @@ function SnowRoadManager.Install(config)
         local cur_curb = state.active_curb[key]
         if want_curb_anim ~= nil then
             if cur_curb == nil or not cur_curb:IsValid() then
-                cur_curb = AcquireEntity(2, frost)
+                cur_curb = AcquireEntity(2, fade_alpha)
                 state.active_curb[key] = cur_curb
             end
             if cur_curb._srv_tx ~= tx or cur_curb._srv_ty ~= ty then
@@ -395,7 +386,6 @@ function SnowRoadManager.Install(config)
         local min_ty = new_ty - new_r
         local max_ty = new_ty + new_r
 
-        -- 回收滑出视窗外的实体至对象池
         for k, ent in pairs(state.active_base) do
             local ty = FLOOR(k / 65536)
             local tx = k - ty * 65536
@@ -413,7 +403,6 @@ function SnowRoadManager.Install(config)
             end
         end
 
-        -- 增量扫描新进入视窗的边缘条带（若跨度较大或首次激活则全窗口扫描）
         if force_full or old_tx == nil or old_ty == nil
             or ABS(new_tx - old_tx) > 3 or ABS(new_ty - old_ty) > 3 or new_r ~= old_r then
             for ty = min_ty, max_ty do
@@ -465,7 +454,6 @@ function SnowRoadManager.Install(config)
             return
         end
 
-        -- 双重防护：巨人国/哈姆雷特春季使用 mud.tex，即便残雪数值尚未归零也不应覆盖春季泥浆图层
         if sm.IsSpring and sm:IsSpring() then
             if state.active then
                 ReleaseAllActive()
@@ -496,16 +484,13 @@ function SnowRoadManager.Install(config)
             return
         end
 
-        -- 若镜头被拉高（如高空视野 Mod），自动按相机距离适度外扩视窗，避免屏幕四角露白
         local eff_r = base_radius
         if cam and type(cam.distance) == "number" and cam.distance > 34 then
             local extra = FLOOR((cam.distance - 30) / 5)
             eff_r = MIN(18, MAX(base_radius, base_radius + extra))
         end
 
-        -- 计算当前薄霜系数：初雪阶段 (snow_pct < 0.33) 按地面实际覆雪上限平滑收敛，避免比原版路面更白
-        local ground_snow_vis = MIN(1.0, snow_pct * 2.4)
-        local cur_frost = MIN(frost_target, ground_snow_vis * frost_target)
+        local fade_alpha = MIN(1.0, MAX(0.08, (snow_pct - SNOW_OFF_THRESHOLD) / SNOW_FULL_FADE_SPAN))
 
         local was_active = state.active
         state.active = true
@@ -514,7 +499,7 @@ function SnowRoadManager.Install(config)
                 EvaluateAndUpdate(false)
             end)
         end
-        ApplyFrostToAll(cur_frost)
+        ApplyFadeToAll(fade_alpha)
 
         local tx, ty = state.map:GetTileCoordsAtPoint(ref_x, 0, ref_z)
         if tx == nil or ty == nil then
@@ -587,7 +572,7 @@ function SnowRoadManager.Install(config)
         state.map = world and world.Map or nil
         state.grid = nil
         state.overlay_is_snow = true
-        state.last_frost = -1
+        state.last_fade_alpha = -1
         state.tile_prio = BuildTilePriorityTable()
         state.prio_road = state.tile_prio[GROUND.ROAD] or 1
         state.tile_cobbleroad = GROUND.COBBLEROAD
@@ -611,7 +596,6 @@ function SnowRoadManager.Install(config)
             SnowRoadManager.OnWorldCreated(world)
         end
 
-        -- 纯事件驱动唤醒：无积雪时零定时器运行（0.000ms）；地面产生积雪后自动启动低频视窗滑窗，融雪或入春立即销毁定时器
         world:ListenForEvent("snowstart", function()
             EvaluateAndUpdate(false)
         end)

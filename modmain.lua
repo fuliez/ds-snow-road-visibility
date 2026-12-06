@@ -11,7 +11,12 @@ Assets =
     Asset("SHADER", "shaders/road_trail_clear.ksh"),
     Asset("SHADER", "shaders/road_trail_natural.ksh"),
     Asset("SHADER", "shaders/road_trail_light.ksh"),
-    Asset("ANIM", "anim/snow_road_tiles.zip"),
+    Asset("IMAGE", "images/trail_edge_soft.tex"),
+    Asset("IMAGE", "images/trail_corner_soft.tex"),
+    Asset("IMAGE", "images/trail_endcap_soft.tex"),
+    Asset("ANIM", "anim/snow_road_clear.zip"),
+    Asset("ANIM", "anim/snow_road_natural.zip"),
+    Asset("ANIM", "anim/snow_road_light.zip"),
 }
 
 local snow_style = GetModConfigData("snow_style") or "natural"
@@ -26,11 +31,12 @@ local enable_turf_cobbleroad = GetModConfigData("enable_turf_cobbleroad") ~= fal
 local view_radius_tiles = GetModConfigData("view_radius_tiles") or 10
 
 -- ============================================================================
--- 1. 自然道路（小径 & 自然卵石路）底层着色器注入
--- 注意：gamelogic.lua:DoInitGame 在 GamePostInit 之前执行，且先调 SetStripEffect
--- 再调 SetStripTextures（由第二个贴图参数区分 roadnoise 与 pathnoise），
--- 因此必须在 ModManager:RegisterPrefabs 阶段完成对 RoadManager.SetStripTextures 的包装，
--- 并向 SetStripEffect 传入 resolvefilepath 解析后的完整路径（C++ ResourceManager 键名）。
+-- 1. 自然道路（小径 & 自然卵石路）底层着色器与无拉伸径向遮罩注入
+-- 说明：
+-- - 原版对自然小径调用 GenerateVB(..., false) 会将 roadedge.tex 沿整条小径纵向拉伸数十倍，
+--   若使用阶跃边贴图会导致出现双轨平行线与黑头尾块。
+-- - 本模块在 SetStripTextures 阶段将小径的 EDGES/CORNERS/ENDS 形状贴图替换为纵向无关的
+--   平滑径向遮罩 trail_*_soft.tex，并在世界空间结合 snow.tex 雪团与 pathnoise.tex 笔触渲染。
 -- ============================================================================
 
 if enable_natural_trails or enable_natural_cobble then
@@ -48,32 +54,51 @@ if enable_natural_trails or enable_natural_cobble then
             return
         end
 
-        -- 每次 RegisterPrefabs 更新当前生效的着色器路径配置（支持主菜单改配置重进档立即生效）
         GLOBAL.rawset(target, "_srv_enable_cobble", enable_natural_cobble)
         GLOBAL.rawset(target, "_srv_enable_trail", enable_natural_trails)
         GLOBAL.rawset(target, "_srv_cobble_ksh", GLOBAL.resolvefilepath(cobble_ksh_rel))
         GLOBAL.rawset(target, "_srv_trail_ksh", GLOBAL.resolvefilepath(trail_ksh_rel))
+        GLOBAL.rawset(target, "_srv_trail_edge_tex", GLOBAL.resolvefilepath("images/trail_edge_soft.tex"))
+        GLOBAL.rawset(target, "_srv_trail_corner_tex", GLOBAL.resolvefilepath("images/trail_corner_soft.tex"))
+        GLOBAL.rawset(target, "_srv_trail_endcap_tex", GLOBAL.resolvefilepath("images/trail_endcap_soft.tex"))
 
         if GLOBAL.rawget(target, "_srv_roadmgr_hooked") then
             return
         end
         GLOBAL.rawset(target, "_srv_roadmgr_hooked", true)
 
+        local road_strips = GLOBAL.ROAD_STRIPS
         local old_set_strip_textures = target.SetStripTextures
         if type(old_set_strip_textures) == "function" then
             target.SetStripTextures = function(rself, strip, base_tex, noise_tex, mini_tex, ...)
+                local is_cobble = type(noise_tex) == "string"
+                    and GLOBAL.rawget(target, "_srv_enable_cobble")
+                    and string.find(noise_tex, "roadnoise", 1, true) ~= nil
+                local is_trail = (not is_cobble)
+                    and type(noise_tex) == "string"
+                    and GLOBAL.rawget(target, "_srv_enable_trail")
+                    and string.find(noise_tex, "pathnoise", 1, true) ~= nil
+
+                if is_trail and type(road_strips) == "table" then
+                    if strip == road_strips.EDGES then
+                        base_tex = GLOBAL.rawget(target, "_srv_trail_edge_tex") or base_tex
+                    elseif strip == road_strips.CORNERS then
+                        base_tex = GLOBAL.rawget(target, "_srv_trail_corner_tex") or base_tex
+                    elseif strip == road_strips.ENDS then
+                        base_tex = GLOBAL.rawget(target, "_srv_trail_endcap_tex") or base_tex
+                    end
+                end
+
                 local ret = old_set_strip_textures(rself, strip, base_tex, noise_tex, mini_tex, ...)
-                if type(noise_tex) == "string" then
-                    if GLOBAL.rawget(target, "_srv_enable_cobble") and string.find(noise_tex, "roadnoise", 1, true) ~= nil then
-                        local ksh = GLOBAL.rawget(target, "_srv_cobble_ksh")
-                        if type(ksh) == "string" then
-                            rself:SetStripEffect(strip, ksh)
-                        end
-                    elseif GLOBAL.rawget(target, "_srv_enable_trail") and string.find(noise_tex, "pathnoise", 1, true) ~= nil then
-                        local ksh = GLOBAL.rawget(target, "_srv_trail_ksh")
-                        if type(ksh) == "string" then
-                            rself:SetStripEffect(strip, ksh)
-                        end
+                if is_cobble then
+                    local ksh = GLOBAL.rawget(target, "_srv_cobble_ksh")
+                    if type(ksh) == "string" then
+                        rself:SetStripEffect(strip, ksh)
+                    end
+                elseif is_trail then
+                    local ksh = GLOBAL.rawget(target, "_srv_trail_ksh")
+                    if type(ksh) == "string" then
+                        rself:SetStripEffect(strip, ksh)
                     end
                 end
                 return ret
