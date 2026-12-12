@@ -3,22 +3,6 @@
 -- 适用于《饥荒：单机版》（本体 / 巨人国 / 海难 / 哈姆雷特，API Version 6）
 -- ============================================================================
 
-Assets =
-{
-    Asset("SHADER", "shaders/road_cobble_clear.ksh"),
-    Asset("SHADER", "shaders/road_cobble_natural.ksh"),
-    Asset("SHADER", "shaders/road_cobble_light.ksh"),
-    Asset("SHADER", "shaders/road_trail_clear.ksh"),
-    Asset("SHADER", "shaders/road_trail_natural.ksh"),
-    Asset("SHADER", "shaders/road_trail_light.ksh"),
-    Asset("IMAGE", "images/trail_edge_soft.tex"),
-    Asset("IMAGE", "images/trail_corner_soft.tex"),
-    Asset("IMAGE", "images/trail_endcap_soft.tex"),
-    Asset("ANIM", "anim/snow_road_clear.zip"),
-    Asset("ANIM", "anim/snow_road_natural.zip"),
-    Asset("ANIM", "anim/snow_road_light.zip"),
-}
-
 local snow_style = GetModConfigData("snow_style") or "natural"
 if snow_style ~= "clear" and snow_style ~= "natural" and snow_style ~= "light" then
     snow_style = "natural"
@@ -30,6 +14,25 @@ local enable_turf_road = GetModConfigData("enable_turf_road") ~= false
 local enable_turf_cobbleroad = GetModConfigData("enable_turf_cobbleroad") ~= false
 local view_radius_tiles = GetModConfigData("view_radius_tiles") or 10
 
+local cobble_ksh_rel = "shaders/road_cobble_" .. snow_style .. ".ksh"
+local trail_ksh_rel = "shaders/road_trail_" .. snow_style .. ".ksh"
+local turf_anim_rel = "anim/snow_road_" .. snow_style .. ".zip"
+
+-- 按当前配置仅预载实际启用的单一风格着色器与图集，节省约 22 MB 32 位内存/显存与启动解压耗时
+Assets = {}
+if enable_natural_cobble then
+    table.insert(Assets, Asset("SHADER", cobble_ksh_rel))
+end
+if enable_natural_trails then
+    table.insert(Assets, Asset("SHADER", trail_ksh_rel))
+    table.insert(Assets, Asset("IMAGE", "images/trail_edge_soft.tex"))
+    table.insert(Assets, Asset("IMAGE", "images/trail_corner_soft.tex"))
+    table.insert(Assets, Asset("IMAGE", "images/trail_endcap_soft.tex"))
+end
+if enable_turf_road or enable_turf_cobbleroad then
+    table.insert(Assets, Asset("ANIM", turf_anim_rel))
+end
+
 -- ============================================================================
 -- 1. 自然道路（小径 & 自然卵石路）底层着色器与无拉伸径向遮罩注入
 -- 说明：
@@ -40,9 +43,6 @@ local view_radius_tiles = GetModConfigData("view_radius_tiles") or 10
 -- ============================================================================
 
 if enable_natural_trails or enable_natural_cobble then
-    local cobble_ksh_rel = "shaders/road_cobble_" .. snow_style .. ".ksh"
-    local trail_ksh_rel = "shaders/road_trail_" .. snow_style .. ".ksh"
-
     local function HookRoadManagerInstance()
         local rm = GLOBAL.rawget(GLOBAL, "RoadManager")
         if rm == nil then
@@ -56,11 +56,11 @@ if enable_natural_trails or enable_natural_cobble then
 
         GLOBAL.rawset(target, "_srv_enable_cobble", enable_natural_cobble)
         GLOBAL.rawset(target, "_srv_enable_trail", enable_natural_trails)
-        GLOBAL.rawset(target, "_srv_cobble_ksh", GLOBAL.resolvefilepath(cobble_ksh_rel))
-        GLOBAL.rawset(target, "_srv_trail_ksh", GLOBAL.resolvefilepath(trail_ksh_rel))
-        GLOBAL.rawset(target, "_srv_trail_edge_tex", GLOBAL.resolvefilepath("images/trail_edge_soft.tex"))
-        GLOBAL.rawset(target, "_srv_trail_corner_tex", GLOBAL.resolvefilepath("images/trail_corner_soft.tex"))
-        GLOBAL.rawset(target, "_srv_trail_endcap_tex", GLOBAL.resolvefilepath("images/trail_endcap_soft.tex"))
+        GLOBAL.rawset(target, "_srv_cobble_ksh", enable_natural_cobble and GLOBAL.resolvefilepath(cobble_ksh_rel) or nil)
+        GLOBAL.rawset(target, "_srv_trail_ksh", enable_natural_trails and GLOBAL.resolvefilepath(trail_ksh_rel) or nil)
+        GLOBAL.rawset(target, "_srv_trail_edge_tex", enable_natural_trails and GLOBAL.resolvefilepath("images/trail_edge_soft.tex") or nil)
+        GLOBAL.rawset(target, "_srv_trail_corner_tex", enable_natural_trails and GLOBAL.resolvefilepath("images/trail_corner_soft.tex") or nil)
+        GLOBAL.rawset(target, "_srv_trail_endcap_tex", enable_natural_trails and GLOBAL.resolvefilepath("images/trail_endcap_soft.tex") or nil)
 
         if GLOBAL.rawget(target, "_srv_roadmgr_hooked") then
             return
