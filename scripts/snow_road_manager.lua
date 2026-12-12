@@ -474,12 +474,12 @@ function SnowRoadManager.Install(config)
             state.grid = CalibrateGrid(state.map)
         end
 
-        local ref_x, ref_z = 0, 0
+        local ref_x, ref_y, ref_z = 0, 0, 0
         local player = GetPlayer()
         if cam and cam.currentpos then
             ref_x, ref_z = cam.currentpos.x, cam.currentpos.z
         elseif player and player:IsValid() then
-            ref_x, _, ref_z = player.Transform:GetWorldPosition()
+            ref_x, ref_y, ref_z = player.Transform:GetWorldPosition()
         else
             return
         end
